@@ -1,23 +1,32 @@
 import Foundation
+import SwiftData
 
-struct Group {
-    let name: String
-}
-
-enum JoinError: Error {
+enum JoinError: LocalizedError {
     case invalidCode
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidCode:
+            return "That join code looks invalid. Please check and try again."
+        }
+    }
 }
 
-class GroupService {
+final class GroupService {
     static let shared = GroupService()
     private init() {}
-    
+
+    // Simulate joining a group by code and returning a SwiftData @Model `Group` instance
     func joinGroup(code: String) async throws -> Group {
-        try await Task.sleep(nanoseconds: 1_000_000_000) // Simulate 1 second network delay
-        guard code.count >= 4 else {
+        try await Task.sleep(nanoseconds: 800_000_000) // Simulate network delay
+
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 4 else {
             throw JoinError.invalidCode
         }
-        let groupName = "Group_" + code.uppercased()
-        return Group(name: groupName)
+
+        // Create a deterministic name from the code for demo purposes
+        let groupName = "Group_" + trimmed.uppercased()
+        return Group(name: groupName, code: trimmed.uppercased())
     }
 }

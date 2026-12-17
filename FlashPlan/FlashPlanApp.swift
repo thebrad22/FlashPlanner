@@ -8,11 +8,16 @@
 import SwiftUI
 import FirebaseCore
 import FirebaseAuth
-import FirebaseFirestore
-import Combine
-import Observation
-import FirebaseDatabase
 
+import Combine
+import FirebaseFirestore
+import Observation
+
+private extension String {
+    var trimmed: String {
+        trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
 // MARK: - App Links
 
 enum AppLinks {
@@ -166,15 +171,18 @@ enum Vote: String, CaseIterable, Identifiable {
 
 struct Plan: Identifiable {
     let id: String
+    var groupId: String?
     var title: String
     var when: Date
     var location: String
     var notes: String
+   
     var createdBy: String
     var createdAt: Date
 
     init(id: String, data: [String: Any]) {
         self.id = id
+        self.groupId = data["groupId"] as? String
         self.title = data["title"] as? String ?? ""
         self.location = data["location"] as? String ?? ""
         self.notes = data["notes"] as? String ?? ""
@@ -184,7 +192,7 @@ struct Plan: Identifiable {
     }
 
     var toFirestore: [String: Any] {
-        [
+        var dict: [String: Any] = [
             "title": title,
             "when": Timestamp(date: when),
             "location": location,
@@ -192,6 +200,10 @@ struct Plan: Identifiable {
             "createdBy": createdBy,
             "createdAt": Timestamp(date: createdAt)
         ]
+        if let groupId, !groupId.isEmpty {
+            dict["groupId"] = groupId
+        }
+        return dict
     }
 }
 
@@ -347,6 +359,13 @@ final class PlansService {
             .limit(to: 50)
     }
 
+    func plansQuery(forGroup groupId: String) -> Query {
+        db.collection("plans")
+            .whereField("groupId", isEqualTo: groupId)
+            .order(by: "createdAt", descending: true)
+            .limit(to: 50)
+    }
+
     func planRef(_ planId: String) -> DocumentReference {
         db.collection("plans").document(planId)
     }
@@ -432,10 +451,10 @@ final class UsersService {
         ], merge: true)
     }
 
-    func recordAvailability(uid: String, groupId: String, freeDates: Set<String>) async throws {
+    func recordAvailability(uid: String, groupId: String, freeDates: Set<String>, freeBuckets: [String: [String]] = [:]) async throws {
         try await userAvailabilityRef(uid).document(groupId).setData([
             "freeDates": Array(freeDates),
-            "updatedAt": Timestamp(date: Date())
+            "freeBuckets": freeBuckets
         ], merge: true)
     }
 }
@@ -470,18 +489,22 @@ final class PlansVM: ObservableObject {
         listener = nil
     }
 
-    func createPlan(title: String, when: Date, location: String, notes: String, uid: String) async throws -> String {
+    func createPlan(title: String, when: Date, location: String, notes: String, uid: String, groupId: String? = nil) async throws -> String {
         let id = UUID().uuidString
+        var data: [String: Any] = [
+            "title": title,
+            "when": Timestamp(date: when),
+            "location": location,
+            "notes": notes,
+            "createdBy": uid,
+            "createdAt": Timestamp(date: Date())
+        ]
+        if let groupId, !groupId.isEmpty {
+            data["groupId"] = groupId
+        }
         let plan = Plan(
             id: id,
-            data: [
-                "title": title,
-                "when": Timestamp(date: when),
-                "location": location,
-                "notes": notes,
-                "createdBy": uid,
-                "createdAt": Timestamp(date: Date())
-            ]
+            data: data
         )
         try await service.planRef(id).setData(plan.toFirestore)
         try await users.linkPlan(uid: uid, planId: id, title: title, when: when)
@@ -562,15 +585,18 @@ struct ShareSheet: UIViewControllerRepresentable {
 // Inserted CreatePlanView here:
 
 struct CreatePlanView: View {
-    var onCreate: (String, Date, String, String) -> Void
+    var onCreate: (String, Date, String, String, String?) -> Void
+    var groupId: String? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(AppThemeManager.self) private var theme
-
+    
     @State private var title = ""
     @State private var when = Date()
     @State private var location = ""
     @State private var notes = ""
-
+    
+    private let prefillName = Notification.Name("FlashPlan.PrefillCreatePlanDate")
+    
     var body: some View {
         NavigationStack {
             Form {
@@ -600,12 +626,83 @@ struct CreatePlanView: View {
                             t,
                             when,
                             location.trimmingCharacters(in: .whitespacesAndNewlines),
-                            notes.trimmingCharacters(in: .whitespacesAndNewlines)
+                            notes.trimmingCharacters(in: .whitespacesAndNewlines),
+                            groupId
                         )
                     }
                     .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
+            .themedToolbarBackground(theme.globalTheme)
+            .onReceive(NotificationCenter.default.publisher(for: prefillName)) { output in
+                if let date = output.object as? Date {
+                    self.when = date
+                }
+            }
+        }
+    }
+}
+
+struct GroupPlanCalendarComposer: View {
+    let groupId: String
+    
+    @EnvironmentObject var session: SessionStore
+    @Environment(AppThemeManager.self) private var theme
+    @Environment(\.dismiss) private var dismiss
+    
+    @StateObject private var vm = PlansVM()
+    
+    @State private var title = ""
+    @State private var when = Date()
+    @State private var location = ""
+    @State private var notes = ""
+    @State private var isWorking = false
+    
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Date") {
+                    DatePicker("Choose date", selection: $when, displayedComponents: [.date, .hourAndMinute])
+                }
+                Section("Plan") {
+                    TextField("What’s the plan?", text: $title)
+                    TextField("Location", text: $location)
+                    TextField("Notes", text: $notes, axis: .vertical)
+                        .lineLimit(3, reservesSpace: true)
+                }
+            }
+            .navigationTitle("New Group Plan")
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(isWorking ? "Creating…" : "Create") {
+                        guard let uid = session.user?.uid else { return }
+                        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty else { return }
+                        isWorking = true
+                        Task {
+                            do {
+                                _ = try await vm.createPlan(
+                                    title: trimmed,
+                                    when: when,
+                                    location: location.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    notes: notes.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    uid: uid,
+                                    groupId: groupId
+                                )
+                                await MainActor.run { dismiss() }
+                            } catch {
+                                print("[Group] Create group plan failed: \(error.localizedDescription)")
+                                await MainActor.run { isWorking = false }
+                            }
+                        }
+                    }
+                    .disabled(isWorking || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .tint(theme.globalTheme.accent)
             .themedToolbarBackground(theme.globalTheme)
         }
     }
@@ -653,15 +750,23 @@ struct CreateGroupView: View {
 struct GroupDetailView: View {
     @EnvironmentObject var session: SessionStore
     @Environment(AppThemeManager.self) private var theme
+    @Environment(\.dismiss) private var dismiss
     let groupId: String
 
     @StateObject private var vm = GroupDetailVM()
     @State private var showShare = false
     @State private var showTheme = false
     @State private var showInvite = false
+    @State private var showComposePlan = false
+       @State private var confirmDeleteGroup = false
 
     // Added showAvailability state for new availability sheet
     @State private var showAvailability = false
+
+    // Added showCreatePlan state for creating a plan in group
+    @State private var showCreatePlan = false
+    
+    @State private var preselectedPlanDate: Date? = nil
 
     private var inviteURL: URL { AppLinks.groupURL(id: groupId) }
 
@@ -671,8 +776,12 @@ struct GroupDetailView: View {
         VStack(spacing: 12) {
             if let group = vm.group {
                 groupHeaderCard(theme: currentTheme)
-                GroupFreeCalendarView(membersCount: vm.members.count, availability: vm.availability)
-                    .padding(.horizontal)
+                GroupFreeCalendarView(membersCount: vm.members.count, availability: vm.availability) { pickedDate in
+                    // Open the create plan sheet prefilled with this date
+                    preselectedPlanDate = pickedDate
+                    showCreatePlan = true
+                }
+                .padding(.horizontal)
                 nonMemberActions(theme: currentTheme)
                 membersList
             } else {
@@ -699,12 +808,29 @@ struct GroupDetailView: View {
                 }
             }
             ToolbarItem(placement: .primaryAction) {
+                            if let me = session.user?.uid, vm.isMember(uid: me) {
+                                Button {
+                                    showComposePlan = true
+                                } label: {
+                                    Image(systemName: "calendar.badge.plus")
+                                }
+                            }
+                        }
+            ToolbarItem(placement: .primaryAction) {
                 if let me = session.user?.uid, vm.isAdmin(uid: me) {
                     Button {
                         showInvite = true
                     } label: {
                         Image(systemName: "person.crop.circle.badge.plus")
                     }
+                }
+            }
+            // Added toolbar button for creating plan in group
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    showCreatePlan = true
+                } label: {
+                    Image(systemName: "plus")
                 }
             }
             ToolbarItem(placement: .navigationBarTrailing) {
@@ -721,6 +847,15 @@ struct GroupDetailView: View {
                     }
                 }
             }
+            ToolbarItem(placement: .secondaryAction) {
+                            if let me = session.user?.uid, vm.isAdmin(uid: me) {
+                                Button(role: .destructive) {
+                                    confirmDeleteGroup = true
+                                } label: {
+                                    Label("Delete Group", systemImage: "trash")
+                                }
+                            }
+                        }
         }
         .sheet(isPresented: $showShare) {
             // Compose a friendly share message with link and invite code
@@ -752,11 +887,38 @@ struct GroupDetailView: View {
         .sheet(isPresented: $showInvite) {
             InviteCodeView(vm: vm) { showInvite = false }
         }
+        .sheet(isPresented: $showComposePlan) {
+                   GroupPlanCalendarComposer(groupId: groupId)
+                       .environmentObject(session)
+                       .environment(theme)
+               }
         // Added sheet for availability view
         .sheet(isPresented: $showAvailability) {
             GroupAvailabilityView(groupId: groupId)
                 .environmentObject(session)
                 .environment(theme)
+        }
+        // Added sheet for create plan in group
+        .sheet(isPresented: $showCreatePlan) {
+            CreatePlanView(onCreate:  { title, when, location, notes, _ in
+                guard let uid = session.user?.uid else { return }
+                Task {
+                    do {
+                        _ = try await PlansVM().createPlan(title: title, when: when, location: location, notes: notes, uid: uid, groupId: groupId)
+                        print("[Group] Created plan for group=\(groupId)")
+                        await MainActor.run { showCreatePlan = false }
+                    } catch {
+                        print("[Group] Create plan failed: \(error.localizedDescription)")
+                        await MainActor.run { showCreatePlan = false }
+                    }
+                }
+            }, groupId: groupId)
+            .onAppear {
+                // Pre-fill the date in the CreatePlanView by posting a notification it observes
+                if let d = preselectedPlanDate {
+                    NotificationCenter.default.post(name: Notification.Name("FlashPlan.PrefillCreatePlanDate"), object: d)
+                }
+            }
         }
         .tint(currentTheme.accent)
         .themedToolbarBackground(currentTheme)
@@ -768,6 +930,21 @@ struct GroupDetailView: View {
                     .environmentObject(session)
                     .environment(theme)
             }
+        }
+        .alert("Delete group?", isPresented: $confirmDeleteGroup) {
+            Button("Delete", role: .destructive) {
+                Task {
+                    do {
+                        try await vm.deleteGroup(groupId: groupId)
+                        await MainActor.run { dismiss() }
+                    } catch {
+                        print("[Group] Delete failed: \(error.localizedDescription)")
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) { }
+        } message: {
+            Text("This will permanently delete the group, members, availability, group plans, and votes.")
         }
     }
 
@@ -890,16 +1067,22 @@ struct GroupDetailView: View {
 struct PlansListView: View {
     @EnvironmentObject var session: SessionStore
     @Environment(AppThemeManager.self) private var theme
+    @Environment(\.dismiss) private var dismiss
 
     @StateObject private var vm = PlansVM()
     @State private var showCreate = false
+    @State private var isCreating = false
+       @State private var createError: String?
 
     var body: some View {
         NavigationStack {
             List {
                 if vm.plans.isEmpty {
-                    Text("No plans yet. Tap + to create one.")
-                        .foregroundStyle(.secondary)
+                    ContentUnavailableView(
+                        "No plans yet",
+                        systemImage: "calendar.badge.plus",
+                        description: Text("Tap + to create your first plan.")
+                    )
                 } else {
                     ForEach(vm.plans) { plan in
                         NavigationLink(destination: PlanEditorView(planId: plan.id)) {
@@ -934,6 +1117,7 @@ struct PlansListView: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Sign Out") {
                         session.signOut()
+                        dismiss()
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
@@ -942,20 +1126,36 @@ struct PlansListView: View {
             }
             .tint(theme.globalTheme.accent)
             .sheet(isPresented: $showCreate) {
-                CreatePlanView { title, when, location, notes in
+                CreatePlanView { title, when, location, notes, groupId in
                     guard let uid = session.user?.uid else { return }
+                    guard !isCreating else { return }
+                                        isCreating = true
                     Task {
                         do {
-                            _ = try await vm.createPlan(title: title, when: when, location: location, notes: notes, uid: uid)
+                            _ = try await vm.createPlan(title: title, when: when, location: location, notes: notes, uid: uid, groupId: groupId)
                             print("[Plans] Create success")
-                            await MainActor.run { showCreate = false }
+                            await MainActor.run {
+                                                            isCreating = false
+                                                            showCreate = false
+                                                        }
                         } catch {
                             print("[Plans] Create failed: \(error.localizedDescription)")
-                            await MainActor.run { showCreate = false }
+                            await MainActor.run {
+                                                            isCreating = false
+                                                            createError = error.localizedDescription
+                                                        }
                         }
                     }
                 }
             }
+            .alert("Couldn’t Create Plan", isPresented: Binding(
+                            get: { createError != nil },
+                            set: { if !$0 { createError = nil } }
+                        )) {
+                            Button("OK", role: .cancel) { createError = nil }
+                        } message: {
+                            Text(createError ?? "Please try again.")
+                        }
             .onAppear { vm.start() }
             .onDisappear { vm.stop() }
         }
@@ -975,6 +1175,7 @@ struct PlanEditorView: View {
     @State private var location: String = ""
     @State private var notes: String = ""
     @State private var isWorking = false
+    @State private var editorError: String?
 
     private func loadFields() {
         if let p = vm.plan {
@@ -988,6 +1189,15 @@ struct PlanEditorView: View {
     var body: some View {
         NavigationStack {
             Form {
+                if vm.plan == nil {
+                    Section {
+                        HStack {
+                            ProgressView()
+                            Text("Loading plan…")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
                 Section("Title") {
                     TextField("Title", text: $title)
                 }
@@ -1004,6 +1214,29 @@ struct PlanEditorView: View {
                         HStack { CountPill(icon: "checkmark.circle", label: "Yes", count: counts.yes) }
                         HStack { CountPill(icon: "questionmark.circle", label: "Maybe", count: counts.maybe) }
                         HStack { CountPill(icon: "xmark.circle", label: "No", count: counts.no) }
+                    }
+                }
+                if vm.plan != nil, let uid = session.user?.uid {
+                    Section("Your Vote") {
+                        let currentVote = vm.myVote(uid: uid)
+                        HStack(spacing: 10) {
+                            ForEach(Vote.allCases) { vote in
+                                Button {
+                                    Task {
+                                        do {
+                                            try await vm.setVote(planId: planId, uid: uid, name: session.displayName, vote: vote)
+                                        } catch {
+                                            print("[Plan] Vote failed: \(error.localizedDescription)")
+                                        }
+                                    }
+                                } label: {
+                                    Label(vote.label, systemImage: vote.symbol)
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(currentVote == vote ? theme.globalTheme.accent : .secondary.opacity(0.5))
+                            }
+                        }
                     }
                 }
                 Section {
@@ -1034,7 +1267,7 @@ struct PlanEditorView: View {
                 ToolbarItem(placement: .topBarLeading) { Button("Close") { dismiss() } }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(isWorking ? "Saving…" : "Save") {
-                        let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let t = title.trimmed
                         guard let p = vm.plan, !t.isEmpty else { return }
                         isWorking = true
                         Task {
@@ -1042,18 +1275,24 @@ struct PlanEditorView: View {
                                 try await PlansService().updatePlan(p.id, fields: [
                                     "title": t,
                                     "when": Timestamp(date: when),
-                                    "location": location.trimmingCharacters(in: .whitespacesAndNewlines),
-                                    "notes": notes.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    "location": location.trimmed,
+                                                                       "notes": notes.trimmed
                                 ])
                                 print("[Plan] Update success id=\(p.id)")
-                                await MainActor.run { isWorking = false }
+                                await MainActor.run {
+                                    isWorking = false
+                                    dismiss()
+                                }
                             } catch {
                                 print("[Plan] Update failed: \(error.localizedDescription)")
-                                await MainActor.run { isWorking = false }
+                                await MainActor.run {
+                                    isWorking = false
+                                    editorError = error.localizedDescription
+                                }
                             }
                         }
                     }
-                    .disabled(isWorking || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || vm.plan == nil)
+                    .disabled(isWorking || title.trimmed.isEmpty || vm.plan == nil)
                 }
             }
             .onAppear {
@@ -1062,6 +1301,22 @@ struct PlanEditorView: View {
             .onChange(of: vm.plan?.id) { _, _ in
                 loadFields()
             }
+            .alert("Couldn’t Save Plan", isPresented: Binding(
+                            get: { editorError != nil || vm.error != nil },
+                            set: { isPresented in
+                                if !isPresented {
+                                    editorError = nil
+                                    vm.error = nil
+                                }
+                            }
+                        )) {
+                            Button("OK", role: .cancel) {
+                                editorError = nil
+                                vm.error = nil
+                            }
+                        } message: {
+                            Text(editorError ?? vm.error ?? "Please try again.")
+                        }
             .onDisappear { vm.stop() }
         }
     }
@@ -1073,13 +1328,16 @@ struct GroupsListView: View {
     @EnvironmentObject var session: SessionStore
     @Environment(AppThemeManager.self) private var theme
     @Environment(DeepLinkRouter.self) private var router
+    @Environment(\.dismiss) private var dismiss
 
     @StateObject private var vm = GroupsVM()
 
     @State private var showCreate = false
+    @State private var showJoin = false
+    @State private var joinCode = ""
     @State private var pendingNavGroupId: String?
     @State private var deepLinkActive = false
-
+    @State private var createGroupError: String?
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -1097,10 +1355,28 @@ struct GroupsListView: View {
                             }
                             Spacer()
                             Button {
-                                print("[Groups] Plus tapped (header)")
-                                showCreate = true
+                                                          print("[Groups] Join tapped (header)")
+                                                          showJoin = true
+                                                      } label: {
+                                                          Label("Join", systemImage: "person.badge.plus")
+                                                              .labelStyle(.iconOnly)
+                                                              .font(.title3)
+                                                      }
+                                                      .tint(theme.globalTheme.accent)
+
+                            Menu {
+                                Button {
+                                    showCreate = true
+                                } label: {
+                                    Label("Create Group", systemImage: "plus")
+                                }
+                                Button {
+                                    showJoin = true
+                                } label: {
+                                    Label("Join Group", systemImage: "person.badge.plus")
+                                }
                             } label: {
-                                Image(systemName: "plus.circle.fill").font(.title2)
+                                Image(systemName: "ellipsis.circle.fill").font(.title2)
                             }
                             .tint(theme.globalTheme.accent)
                         }
@@ -1109,6 +1385,28 @@ struct GroupsListView: View {
                     .padding(.top, 8)
 
                     LazyVStack(spacing: 14) {
+                        if vm.groups.isEmpty {
+                                                   VStack(spacing: 10) {
+                                                       Text("No groups yet")
+                                                           .font(.headline)
+                                                       Text("Create a new group or join with an invite code.")
+                                                           .font(.footnote)
+                                                           .foregroundStyle(.secondary)
+                                                           .multilineTextAlignment(.center)
+                                                       Button {
+                                                           print("[Groups] Join tapped (empty state)")
+                                                           showJoin = true
+                                                       } label: {
+                                                           Label("Join Group", systemImage: "person.badge.plus")
+                                                       }
+                                                       .buttonStyle(.bordered)
+                                                   }
+                                                   .padding(20)
+                                                   .frame(maxWidth: .infinity)
+                                                   .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                                   .padding(.horizontal)
+                                               }
+
                         ForEach(vm.groups) { group in
                             let groupId = group.id
                             NavigationLink(destination: GroupDetailView(groupId: groupId)) {
@@ -1129,10 +1427,18 @@ struct GroupsListView: View {
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        print("[Groups] Plus tapped (toolbar)")
-                        showCreate = true
-                    } label: { Image(systemName: "plus.circle.fill") }
+                    HStack(spacing: 12) {
+                                            Button {
+                                                print("[Groups] Join tapped (toolbar)")
+                                                showJoin = true
+                                            } label: {
+                                                Image(systemName: "person.badge.plus")
+                                            }
+                                            Button {
+                                                print("[Groups] Plus tapped (toolbar)")
+                                                showCreate = true
+                                            } label: { Image(systemName: "plus.circle.fill") }
+                                        }
                 }
             }
             .background(theme.globalTheme.gradient.opacity(0.06))
@@ -1151,11 +1457,22 @@ struct GroupsListView: View {
                             }
                         } catch {
                             print("[Groups] Create failed: \(error.localizedDescription)")
-                            await MainActor.run { done() }
+                            await MainActor.run {
+                                                            createGroupError = error.localizedDescription
+                                                            done()
+                                                        }
                         }
                     }
                 }
             }
+            .alert("Couldn’t Create Group", isPresented: Binding(
+                            get: { createGroupError != nil },
+                            set: { if !$0 { createGroupError = nil } }
+                        )) {
+                            Button("OK", role: .cancel) { createGroupError = nil }
+                        } message: {
+                            Text(createGroupError ?? "Please try again.")
+                        }
             .overlay(alignment: .center) {
                 if let id = pendingNavGroupId {
                     NavigationLink(value: id) { EmptyView() }
@@ -1516,6 +1833,7 @@ struct CalendarPlanLegend: View {
 struct AccountSettingsView: View {
     @EnvironmentObject var session: SessionStore
     @Environment(AppThemeManager.self) private var theme
+    @Environment(\.dismiss) private var dismiss
 
     @State private var name: String = ""
     @State private var email: String = ""
@@ -1679,22 +1997,26 @@ struct GroupAvailability: Identifiable, Equatable, Hashable {
     let id: String // uid
     let name: String
     let freeDates: Set<String> // ISO yyyy-MM-dd
+    let freeBuckets: [String: [String]] // date ISO -> ["morning","afternoon","evening"]
 
     init(id: String, data: [String: Any]) {
         self.id = id
         self.name = data["name"] as? String ?? "Someone"
         let arr = data["freeDates"] as? [String] ?? []
         self.freeDates = Set(arr)
+        let buckets = data["freeBuckets"] as? [String: [String]] ?? [:]
+        self.freeBuckets = buckets
     }
 
     static func == (lhs: GroupAvailability, rhs: GroupAvailability) -> Bool {
-        lhs.id == rhs.id && lhs.name == rhs.name && lhs.freeDates == rhs.freeDates
+        lhs.id == rhs.id && lhs.name == rhs.name && lhs.freeDates == rhs.freeDates && lhs.freeBuckets == rhs.freeBuckets
     }
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(id)
         hasher.combine(name)
         hasher.combine(freeDates)
+        hasher.combine(freeBuckets)
     }
 }
 
@@ -1824,6 +2146,38 @@ final class GroupsService {
         try await membersRef(groupId).document(uid).delete()
         try? await users.unlinkGroup(uid: uid, groupId: groupId)
     }
+    func deleteGroup(groupId: String) async throws {
+            let groupSnap = try await groupRef(groupId).getDocument()
+            let memberIds = groupSnap.data()?[
+                "memberIds"
+            ] as? [String] ?? []
+
+            let membersSnap = try await membersRef(groupId).getDocuments()
+            for doc in membersSnap.documents {
+                try? await membersRef(groupId).document(doc.documentID).delete()
+            }
+
+            let availabilitySnap = try await availabilityRef(groupId).getDocuments()
+            for doc in availabilitySnap.documents {
+                try? await availabilityRef(groupId).document(doc.documentID).delete()
+            }
+
+            let plansSnap = try await db.collection("plans").whereField("groupId", isEqualTo: groupId).getDocuments()
+            for planDoc in plansSnap.documents {
+                let votesSnap = try await db.collection("plans").document(planDoc.documentID).collection("votes").getDocuments()
+                for voteDoc in votesSnap.documents {
+                    try? await db.collection("plans").document(planDoc.documentID).collection("votes").document(voteDoc.documentID).delete()
+                }
+                try? await db.collection("plans").document(planDoc.documentID).delete()
+            }
+
+            for uid in memberIds {
+                try? await users.unlinkGroup(uid: uid, groupId: groupId)
+            }
+
+            try await groupRef(groupId).delete()
+        }
+
 
     func regenerateInviteCode(groupId: String) async throws -> String {
         let code = String(UUID().uuidString.prefix(6)).uppercased()
@@ -1852,12 +2206,13 @@ final class GroupsService {
         db.collection("groups").document(groupId).collection("availability")
     }
 
-    func setAvailability(groupId: String, uid: String, name: String, freeDates: Set<String>) async throws {
+    func setAvailability(groupId: String, uid: String, name: String, freeDates: Set<String>, freeBuckets: [String: [String]] = [:]) async throws {
         try await availabilityRef(groupId).document(uid).setData([
             "name": name,
-            "freeDates": Array(freeDates)
+            "freeDates": Array(freeDates),
+            "freeBuckets": freeBuckets
         ], merge: true)
-        try await users.recordAvailability(uid: uid, groupId: groupId, freeDates: freeDates)
+        try await users.recordAvailability(uid: uid, groupId: groupId, freeDates: freeDates, freeBuckets: freeBuckets)
     }
 }
 
@@ -1892,6 +2247,10 @@ final class GroupsVM: ObservableObject {
 
     func createGroup(name: String, uid: String, displayName: String) async throws -> String {
         try await service.createGroup(name: name, uid: uid, displayName: displayName)
+    }
+    
+    func joinWithCode(_ code: String, uid: String, displayName: String) async throws {
+        try await service.joinGroup(usingCode: code, uid: uid, name: displayName)
     }
 }
 
@@ -1992,6 +2351,9 @@ final class GroupDetailVM: ObservableObject {
     func remove(uid: String) async throws {
         try await service.removeMember(groupId: group?.id ?? "", uid: uid)
     }
+    func deleteGroup(groupId: String) async throws {
+        try await service.deleteGroup(groupId: groupId)
+    }
 
     func regenerateCode() async throws -> String {
         try await service.regenerateInviteCode(groupId: group?.id ?? "")
@@ -2001,9 +2363,9 @@ final class GroupDetailVM: ObservableObject {
         try await service.joinGroup(usingCode: code, uid: uid, name: name)
     }
 
-    // Added availability setter
-    func setMyAvailability(groupId: String, uid: String, name: String, freeDates: Set<String>) async throws {
-        try await service.setAvailability(groupId: groupId, uid: uid, name: name, freeDates: freeDates)
+    // Added availability setter with buckets
+    func setMyAvailability(groupId: String, uid: String, name: String, freeDates: Set<String>, freeBuckets: [String: [String]]) async throws {
+        try await service.setAvailability(groupId: groupId, uid: uid, name: name, freeDates: freeDates, freeBuckets: freeBuckets)
     }
 }
 
@@ -2143,12 +2505,20 @@ struct GroupAvailabilityView: View {
         guard let date = Calendar.current.date(from: comps) else { return nil }
         return Self.isoFormatter.string(from: date)
     }
+    
+    // Added buckets state for time-of-day per date
+    @State private var buckets: [String: Set<String>] = [:] // ISO date -> set of buckets
+
+    private let bucketNames: [String] = ["morning", "afternoon", "evening"]
 
     private func updateSelectionFromVM() {
         guard let uid = session.user?.uid else { return }
         if let me = vm.availability.first(where: { $0.id == uid }) {
             let comps = me.freeDates.compactMap(components(from:))
             selection = Set(comps)
+            for (k, v) in me.freeBuckets {
+                buckets[k] = Set(v)
+            }
         }
     }
 
@@ -2184,6 +2554,45 @@ struct GroupAvailabilityView: View {
                     
                     MultiDatePicker("Select Dates", selection: $selection)
                         .padding(.horizontal)
+                    
+                    // Added UI for buckets selection per selected date
+                    if !selection.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Times of day")
+                                .font(.subheadline.bold())
+                                .padding(.horizontal)
+                            let selectedDates: [DateComponents] = Array(selection).sorted { (lhs, rhs) in
+                                let ld = Calendar.current.date(from: lhs) ?? .distantPast
+                                let rd = Calendar.current.date(from: rhs) ?? .distantPast
+                                return ld < rd
+                            }
+                            ForEach(Array(selectedDates.enumerated()), id: \.offset) { item in
+                                let comps = item.element
+                                if let iso = isoString(from: comps) {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        HStack { Text(iso).font(.footnote.bold()); Spacer() }
+                                        HStack(spacing: 12) {
+                                            ForEach(bucketNames, id: \.self) { b in
+                                                let isOn = buckets[iso, default: []].contains(b)
+                                                Button(isOn ? b.capitalized : b.capitalized) {
+                                                    var set = buckets[iso, default: []]
+                                                    if set.contains(b) { set.remove(b) } else { set.insert(b) }
+                                                    buckets[iso] = set
+                                                }
+                                                .font(.caption)
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 6)
+                                                .background(isOn ? Color.accentColor.opacity(0.2) : Color.secondary.opacity(0.1))
+                                                .clipShape(Capsule())
+                                            }
+                                        }
+                                    }
+                                    .padding(.horizontal)
+                                    .padding(.vertical, 4)
+                                }
+                            }
+                        }
+                    }
 
                     if !topDates.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
@@ -2218,9 +2627,10 @@ struct GroupAvailabilityView: View {
                         guard let uid = session.user?.uid else { return }
                         isSaving = true
                         let freeDates: Set<String> = Set(selection.compactMap { isoString(from: $0) })
+                        let serialBuckets: [String: [String]] = buckets.mapValues { Array($0) }
                         Task {
                             do {
-                                try await vm.setMyAvailability(groupId: groupId, uid: uid, name: session.displayName, freeDates: freeDates)
+                                try await vm.setMyAvailability(groupId: groupId, uid: uid, name: session.displayName, freeDates: freeDates, freeBuckets: serialBuckets)
                                 print("[Availability] Save success")
                                 await MainActor.run {
                                     isSaving = false
@@ -2254,6 +2664,7 @@ struct GroupAvailabilityView: View {
 struct GroupFreeCalendarView: View {
     let membersCount: Int
     let availability: [GroupAvailability]
+    var onSelectDate: ((Date) -> Void)? = nil
 
     @Environment(AppThemeManager.self) private var theme
 
@@ -2267,11 +2678,8 @@ struct GroupFreeCalendarView: View {
         return f
     }()
 
-    @State private var dummySelection: Set<DateComponents> = [] // MultiDatePicker requires a binding
-
-    private func iso(from comps: DateComponents) -> String? {
-        guard let d = Calendar.current.date(from: comps) else { return nil }
-        return Self.isoFormatter.string(from: d)
+    private func date(from comps: DateComponents) -> Date? {
+        Calendar.current.date(from: comps)
     }
 
     private func components(from iso: String) -> DateComponents? {
@@ -2304,36 +2712,135 @@ struct GroupFreeCalendarView: View {
         return nil
     }
 
+    // Custom exact day calendar allowing taps on each day
+    private struct ExactDayCalendar: View {
+        var onTap: (Date) -> Void
+        var colorForDay: (DateComponents) -> Color?
+
+        @State private var monthOffset: Int = 0
+
+        private var currentMonthDate: Date {
+            let cal = Calendar.current
+            return cal.date(byAdding: .month, value: monthOffset, to: Date()) ?? Date()
+        }
+
+        private var monthMetadata: (start: Date, range: Range<Int>, firstWeekday: Int) {
+            let cal = Calendar.current
+            let comps = cal.dateComponents([.year, .month], from: currentMonthDate)
+            let start = cal.date(from: comps) ?? Date()
+            let range = cal.range(of: .day, in: .month, for: start) ?? 1..<29
+            let firstWeekday = cal.component(.weekday, from: start) // 1=Sun ... 7=Sat (default)
+            return (start, range, firstWeekday)
+        }
+
+        private let weekdaySymbols: [String] = {
+            var syms = Calendar.current.shortWeekdaySymbols
+            return syms
+        }()
+
+        private func dateFor(day: Int) -> Date? {
+            let cal = Calendar.current
+            return cal.date(byAdding: .day, value: day - 1, to: monthMetadata.start)
+        }
+
+        private func compsFor(day: Int) -> DateComponents? {
+            guard let d = dateFor(day: day) else { return nil }
+            return Calendar.current.dateComponents([.year, .month, .day], from: d)
+        }
+
+        var body: some View {
+            VStack(spacing: 8) {
+                // Header with month navigation
+                HStack {
+                    Button { monthOffset -= 1 } label: { Image(systemName: "chevron.left") }
+                    Spacer()
+                    Text(currentMonthDate, style: .date)
+                        .font(.headline)
+                    Spacer()
+                    Button { monthOffset += 1 } label: { Image(systemName: "chevron.right") }
+                }
+                .padding(.horizontal, 4)
+
+                // Weekday headers
+                HStack {
+                    ForEach(weekdaySymbols, id: \.self) { s in
+                        Text(s.uppercased())
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+
+                // Grid
+                let leadingBlanks = (monthMetadata.firstWeekday - Calendar.current.firstWeekday + 7) % 7
+                let totalCells = leadingBlanks + monthMetadata.range.count
+                let rows = Int(ceil(Double(totalCells) / 7.0))
+
+                VStack(spacing: 6) {
+                    ForEach(0..<rows, id: \.self) { row in
+                        HStack(spacing: 6) {
+                            ForEach(0..<7, id: \.self) { col in
+                                let idx = row * 7 + col
+                                if idx < leadingBlanks || idx >= totalCells {
+                                    Color.clear.frame(maxWidth: .infinity).aspectRatio(1, contentMode: .fit)
+                                } else {
+                                    let dayNumber = idx - leadingBlanks + monthMetadata.range.lowerBound
+                                    let comps = compsFor(day: dayNumber)
+                                    let color = comps.flatMap { colorForDay($0) }
+                                    Button(action: {
+                                        if let d = dateFor(day: dayNumber) { onTap(d) }
+                                    }) {
+                                        ZStack {
+                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                .fill((color ?? Color.clear).opacity(color == nil ? 0 : 0.2))
+                                            Text("\(dayNumber)")
+                                                .font(.callout)
+                                                .foregroundStyle(.primary)
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                    .frame(maxWidth: .infinity)
+                                    .aspectRatio(1, contentMode: .fit)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Group Free Days")
                 .font(.headline)
                 .padding(.horizontal, 4)
-            MultiDatePicker("", selection: $dummySelection)
-                .overlay(
-                    GeometryReader { proxy in
-                        // We can't directly access day cells, so provide a legend instead
-                        // and keep the calendar context nearby. To visually indicate,
-                        // we provide a compact legend and rely on the list below for counts.
-                        Color.clear
-                    }
-                )
+            ExactDayCalendar(onTap: { date in
+                onSelectDate?(date)
+            }, colorForDay: { comps in
+                color(for: comps)
+            })
             // Small legend
             HStack(spacing: 12) {
                 HStack(spacing: 6) {
                     Circle().fill(Color.green).frame(width: 10, height: 10)
-                    Text("Everyone free")
+                    Text("Everyone")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 HStack(spacing: 6) {
                     Circle().fill(Color.blue).frame(width: 10, height: 10)
-                    Text("> 50% free")
+                    Text("Most")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             }
             .padding(.horizontal, 4)
+
+            Text("Tip: Tap the calendar to quick-create a plan on the selected month.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 4)
 
             // Top free dates for this group
             let itemsMap: [String: Int] = {
@@ -2356,6 +2863,9 @@ struct GroupFreeCalendarView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Best dates for this group")
                         .font(.subheadline.bold())
+                    Text("Ranked by number of members available")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     let topItems: [(date: Date, count: Int)] = Array(items.prefix(10))
                     let enumeratedTopItems: [(offset: Int, element: (date: Date, count: Int))] = Array(topItems.enumerated())
                     ForEach(enumeratedTopItems, id: \.offset) { item in
@@ -2364,15 +2874,15 @@ struct GroupFreeCalendarView: View {
                             Spacer()
                             let c = item.element.count
                             if membersCount > 0 && c == membersCount {
-                                Text("Everyone free")
+                                Text("Everyone")
                                     .font(.caption)
                                     .foregroundStyle(.green)
                             } else if membersCount > 0 && c * 2 > membersCount {
-                                Text("> 50% free")
+                                Text("Most")
                                     .font(.caption)
                                     .foregroundStyle(.blue)
                             } else {
-                                Text("\(c)/\(membersCount)")
+                                Text("Low (\(c)/\(membersCount))")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -2503,11 +3013,55 @@ private struct GroupThemeRow: View {
         }
     }
 }
+struct JoinGroupCodeView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(AppThemeManager.self) private var theme
+
+    var onJoin: (String, @escaping () -> Void) -> Void
+
+    @State private var code = ""
+    @State private var isWorking = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Enter Invite Code") {
+                    TextField("ABC123", text: $code)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                }
+            }
+            .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
+            .tint(theme.globalTheme.accent)
+            .navigationTitle("Join Group")
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(isWorking ? "Joining…" : "Join") {
+                        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty else { return }
+                        isWorking = true
+                        onJoin(trimmed) {
+                            isWorking = false
+                            dismiss()
+                        }
+                    }
+                    .disabled(isWorking || code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .themedToolbarBackground(theme.globalTheme)
+        }
+    }
+}
 
 
 struct InviteCodeView: View {
     @EnvironmentObject var session: SessionStore
     @Environment(AppThemeManager.self) private var theme
+    @Environment(\.dismiss) private var dismiss
 
     let vm: GroupDetailVM
     var onDismiss: () -> Void
@@ -2685,7 +3239,4 @@ struct RequestsView: View {
         }
     }
 }
-
-
-
 

@@ -2,7 +2,7 @@ import Foundation
 import SwiftData
 
 @Model
-final class Group: Identifiable, Codable {
+final class Group: Identifiable, Hashable {
     @Attribute(.unique) var id: UUID
     var name: String
     var code: String
@@ -13,5 +13,14 @@ final class Group: Identifiable, Codable {
         self.name = name
         self.code = code
         self.createdAt = createdAt
+    }
+
+    // MARK: - Hashable
+    static func == (lhs: Group, rhs: Group) -> Bool {
+        lhs.id == rhs.id
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
     }
 }
